@@ -1,0 +1,85 @@
+# Week 1 — MapReduce
+
+## Goal
+
+I wanted to review MIT's 6.5840 (Distributed Systems), which I started last year but never finished.
+This week I reread the original MapReduce paper, rewatched the lecture, and did a code review of
+my old implementation.
+
+---
+
+## Key Ideas
+
+- **Two-phase execution**: all Map tasks must finish before any Reduce task begins. This is a hard
+  barrier — Reduce workers that ask for work before maps are done are told to wait, not given
+  partial work.
+- **Intermediate files as the hand-off**: Map workers write their output to local disk as
+  `mr-M-R` files (one per reduce partition). Reduce workers then pull these over the network.
+  The distributed filesystem only holds input and final output.
+- **Partitioning by hash**: each key-value pair emitted by a Map worker is routed to a specific
+  Reduce worker by `hash(key) % nReduce`. This ensures all values for the same key land in the
+  same Reduce task, which is what makes the grouping step possible.
+- **Fault tolerance via timeout**: the coordinator assigns a task and starts a timer. If the
+  worker hasn't reported completion within 10 seconds, the task is reset to unassigned and
+  handed to another worker. No special failure detection needed.
+- **Stragglers and backup tasks**: near the end of a job, the coordinator speculatively re-issues
+  in-progress tasks to idle workers. Whichever copy finishes first wins. This eliminates the
+  long-tail latency caused by slow machines.
+- **Atomic output with rename**: workers write to a temp file and rename it to the final name
+  only after fully writing. This prevents a reducer from reading a half-written intermediate file
+  from a crashed mapper.
+- **Coordinator is the single source of truth**: workers are stateless pollers. They ask "give me
+  work", do it, report back, and repeat. All state lives in the coordinator, which simplifies
+  recovery enormously.
+- **Locality optimization**: in the real system, the coordinator tries to schedule Map tasks on
+  machines that already have the input chunk in local storage (via GFS), saving network bandwidth.
+- **Combiners**: an optional local reduce step run on the Map worker before writing intermediate
+  files — useful for commutative/associative operations like counting, where you can pre-aggregate
+  before the shuffle.
+
+---
+
+## Mini Demo / Code Snippet
+
+**No worker identity in RPC structs**
+
+```go
+type WorkerArgs struct {
+    MapTaskNumber    int  // finished maptask number
+    ReduceTaskNumber int  // finished reducetask number
+}
+```
+
+`WorkerArgs` has no worker ID field. The coordinator can't distinguish "task 3 finished by
+worker A" from a stale duplicate completion arriving from a previously-timed-out worker A.
+The paper assigns unique worker IDs for exactly this reason. The implementation handles the
+*duplicate completion* case correctly (idempotency check: `if log[task] != 2`), but you lose
+traceability and can't log or debug which worker did what.
+
+---
+
+## Mistakes / Gotchas
+
+- **Close after rename**: in the reduce path, I rename the temp file to its final name before
+  closing the file handle. On Linux this works fine, but logically it's backwards — you should
+  flush and close before renaming to guarantee all bytes are on disk.
+- **No backup tasks**: the 10-second timeout reruns failed tasks, but there's no proactive
+  speculative execution for slow workers. A straggler on the last map task blocks all reduces
+  for up to 10 seconds. The paper's backup task mechanism handles this, but I skipped it.
+- **Magic numbers for task state**: `0/1/2/3` for task types are scattered across coordinator
+  and worker without constants. It works, but reading `if reply.Tasktype == 2` tells you nothing
+  without going back to the comment in `rpc.go`.
+- **What I got right**: the **atomic rename** on intermediate files (temp file → final name
+  only after fully writing), and the **two-phase barrier** (no reduces start until all maps
+  finish) — these are the two core correctness invariants from the paper and both are solid.
+
+---
+
+## Next Week
+
+- Start Lab 2 of 6.5840 (Raft consensus) — or take a detour into something else entirely
+- If doing Raft: read the Raft paper first and sketch the leader election state machine before
+  touching code
+- Decide whether to write a blog about the process of re-learning something old vs. learning
+  something new — the experience of rereading MapReduce was surprisingly different from reading
+  it the first time
